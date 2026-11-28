@@ -44,6 +44,8 @@ static_assert(XboxPdata::PowerPCInstructions ==
 
 namespace Opcode {
 enum : unsigned {
+  TrapDoublewordImmediate = 2,
+  TrapWordImmediate = 3,
   VMX128 = 4,
   Mulli = 7,
   Subfic = 8,
@@ -102,12 +104,14 @@ enum : unsigned {
 namespace ExtendedOpcode {
 enum : unsigned {
   Cmp = 0,
+  TrapWord = 4,
   Ldx = 21,
   Lwzx = 23,
   And = 28,
   Cmpl = 32,
   Subf = 40,
   Andc = 60,
+  TrapDoubleword = 68,
   Lbzx = 87,
   Lvx = 103,
   Nor = 124,
@@ -497,7 +501,9 @@ bool Interpreter<A, R>::mayWriteRegister(Instruction ins, unsigned reg) {
       op == Opcode::Stfdu || (op == Opcode::Std && !ins.plainDS()))
     return ins.ra() == reg;
   if (op != Opcode::Extended) {
-    if (op == Opcode::VMX128 || op == Opcode::CmplImmediate ||
+    if (op == Opcode::TrapDoublewordImmediate ||
+        op == Opcode::TrapWordImmediate || op == Opcode::VMX128 ||
+        op == Opcode::CmplImmediate ||
         op == Opcode::CmpImmediate ||
         (op >= Opcode::ConditionalBranch && op <= Opcode::BranchExtended) ||
         op == Opcode::Stw || op == Opcode::Stb || op == Opcode::Sth ||
@@ -515,7 +521,8 @@ bool Interpreter<A, R>::mayWriteRegister(Instruction ins, unsigned reg) {
       xo == ExtendedOpcode::Andc || xo == ExtendedOpcode::Nor ||
       xo == ExtendedOpcode::Xor || xo == ExtendedOpcode::Nand)
     return ins.ra() == reg;
-  if (xo == ExtendedOpcode::Mtspr || xo == ExtendedOpcode::Mtcrf ||
+  if (xo == ExtendedOpcode::TrapWord || xo == ExtendedOpcode::TrapDoubleword ||
+      xo == ExtendedOpcode::Mtspr || xo == ExtendedOpcode::Mtcrf ||
       xo == ExtendedOpcode::Cmp || xo == ExtendedOpcode::Cmpl)
     return false;
   if (xo == ExtendedOpcode::Lwzx || xo == ExtendedOpcode::Ldx ||

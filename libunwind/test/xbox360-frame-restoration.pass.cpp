@@ -388,6 +388,35 @@ static void testBodyComparisons() {
   assert(regs.ip == ReturnPC && regs.gpr[1] == CallerSP);
 }
 
+static void testBodyTraps() {
+  const uint32_t ins[] = {
+      0xfbe1fff0, // std r31,-16(r1)
+      0x9421ff80, // stwu r1,-128(r1)
+      0x7c3f0b78, // mr r31,r1
+      0x7fe00008, // tw 31,r0,r0
+      0x48000101, // body call
+      0x4e800020,
+  };
+  const uint32_t traps[] = {0x7fe00008, 0x7fff0088, 0x0fff0000, 0x0bff0000};
+  static Memory memory;
+  putInstructions(memory, ins, 6);
+  memory.put64(CallerSP - 16, 31);
+  unw_proc_info_t info = function(6, 3);
+  uint32_t frameSize = 128;
+  for (uint32_t trap : traps) {
+    memory.put32(Code + 12, trap);
+    Registers regs;
+    regs.gpr[1] = CallerSP - 128;
+    regs.gpr[31] = CallerSP - 128;
+    regs.ip = Code + 16;
+    regs.lr = ReturnPC;
+    XboxFrame::Interpreter<Memory, Registers> frame(memory, regs, info, Code,
+                                                    0x1000);
+    assert(frame.step(true, &frameSize) == UNW_STEP_SUCCESS);
+    assert(regs.ip == ReturnPC && regs.gpr[1] == CallerSP);
+  }
+}
+
 static void testDynamicFrame() {
   const uint32_t ins[] = {
       0x7d8802a6, 0x9181fff8, 0xfbe1fff0, 0x9421ff80,
@@ -501,6 +530,7 @@ int main() {
   testCleanupParentFramePointer();
   testUnsupportedState();
   testBodyComparisons();
+  testBodyTraps();
   testDynamicFrame();
   testCleanupParent();
 #if defined(__powerpc64__) && defined(_XBOX) && _XBOX_VER == 200
