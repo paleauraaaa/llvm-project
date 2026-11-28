@@ -279,7 +279,8 @@ public:
   }
 
   int step(bool requireEstablished = false,
-           const uint32_t *parentFrameSize = nullptr);
+           const uint32_t *parentFrameSize = nullptr,
+           bool useCallSite = false);
 
 private:
   A &as;
@@ -705,7 +706,8 @@ bool Interpreter<A, R>::restore(uint32_t cfa) {
 
 template <typename A, typename R>
 int Interpreter<A, R>::step(bool requireEstablished,
-                            const uint32_t *parentFrameSize) {
+                            const uint32_t *parentFrameSize,
+                            bool useCallSite) {
   uint64_t rawPC = regs.getIP();
   if (rawPC > UINT32_MAX || (rawPC & 3) || rawPC < info.start_ip ||
       rawPC > info.end_ip)
@@ -716,6 +718,12 @@ int Interpreter<A, R>::step(bool requireEstablished,
                           uint32_t(info.end_ip - info.start_ip), imageBase,
                           imageSize))
     return UNW_EBADFRAME;
+  if (useCallSite) {
+    if (pc - uint32_t(info.start_ip) < XboxPdata::InstructionSize)
+      return UNW_EBADFRAME;
+    // The instruction at a return address has not executed yet.
+    pc -= XboxPdata::InstructionSize;
+  }
   uint32_t prologueSize = (info.format & XboxPdata::PrologueLengthMask) *
                           XboxPdata::InstructionSize;
   uint32_t prologueEnd = uint32_t(info.start_ip) + prologueSize;

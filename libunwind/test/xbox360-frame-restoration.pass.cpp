@@ -150,6 +150,16 @@ static void testBodyAndPartialPrologue() {
   uint32_t frameSize = 128;
   assert(established.step(true, &frameSize) == UNW_STEP_SUCCESS);
   body = regs;
+  XboxFrame::Interpreter<Memory, Registers> callSite(memory, body, info, Code,
+                                                     0x1000);
+  assert(callSite.step(true, &frameSize, true) == UNW_STEP_SUCCESS);
+  assert(body.gpr[1] == CallerSP && body.ip == ReturnPC);
+  body = regs;
+  body.ip = Code;
+  XboxFrame::Interpreter<Memory, Registers> missingCallSite(memory, body, info,
+                                                            Code, 0x1000);
+  assert(missingCallSite.step(true, &frameSize, true) == UNW_EBADFRAME);
+  body = regs;
   body.ip = Code + 32;
   XboxFrame::Interpreter<Memory, Registers> wrongSize(memory, body, info, Code,
                                                       0x1000);
@@ -255,6 +265,12 @@ static void testEpilogue() {
                                                        Code, 0x1000);
     assert(epilogue.step(true) == UNW_EBADFRAME);
     assert(memcmp(&rejected, &regs, sizeof(regs)) == 0);
+    if (pc > 5) {
+      XboxFrame::Interpreter<Memory, Registers> entered(memory, rejected, info,
+                                                        Code, 0x1000);
+      assert(entered.step(true, nullptr, true) == UNW_EBADFRAME);
+      assert(memcmp(&rejected, &regs, sizeof(regs)) == 0);
+    }
     assert(step(memory, regs, function(10, 4)) == UNW_STEP_SUCCESS);
     assert(regs.ip == ReturnPC && regs.gpr[1] == CallerSP);
     assert(regs.gpr[31] == 0x12345678);

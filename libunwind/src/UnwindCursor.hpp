@@ -990,7 +990,8 @@ public:
   int getXboxSEHFrame(__unw_xbox_seh_frame &frame);
   int getXboxSEHScope(uintptr_t controlPC, uint32_t scopeIndex,
                       __unw_xbox_seh_scope &scope, bool validateTarget = true);
-  int getXboxSEHParent(const __unw_xbox_seh_frame &frame, uintptr_t &parent);
+  int getXboxSEHParent(const __unw_xbox_seh_frame &frame, uintptr_t controlPC,
+                       uintptr_t &parent);
   int callXboxSEHScope(uintptr_t controlPC, uint32_t scopeIndex,
                        uintptr_t argument,
                        const __unw_xbox_seh_cleanup_state *state,
@@ -3541,6 +3542,7 @@ int UnwindCursor<A, R>::getXboxSEHScope(uintptr_t controlPC,
 
 template <typename A, typename R>
 int UnwindCursor<A, R>::getXboxSEHParent(const __unw_xbox_seh_frame &frame,
+                                         uintptr_t controlPC,
                                          uintptr_t &parent) {
   uint64_t sp = _registers.getSP();
   uint64_t fp = _registers.getRegister(UNW_PPC64_R31);
@@ -3560,7 +3562,8 @@ int UnwindCursor<A, R>::getXboxSEHParent(const __unw_xbox_seh_frame &frame,
   const uint32_t *parentFrameSize = (frame.flags & XboxSEH::CleanupFunclet)
                                         ? nullptr
                                         : &frame.parent_frame_size;
-  int status = interpreter.step(true, parentFrameSize);
+  int status = interpreter.step(true, parentFrameSize,
+                                controlPC != _registers.getIP());
   if (status != UNW_STEP_SUCCESS)
     return status < 0 ? status : UNW_EBADFRAME;
   uintptr_t value = uintptr_t(fp + frame.parent_frame_size);
@@ -3594,7 +3597,7 @@ int UnwindCursor<A, R>::callXboxSEHScope(
   if (state ? scope.handler != 0 : scope.handler == 0)
     return UNW_EBADFRAME;
   uintptr_t parent;
-  status = getXboxSEHParent(frame, parent);
+  status = getXboxSEHParent(frame, controlPC, parent);
   if (status != UNW_ESUCCESS)
     return status;
   if (state) {
@@ -3639,7 +3642,7 @@ int UnwindCursor<A, R>::prepareXboxSEHHandler(uintptr_t controlPC,
       !scope.handler)
     return UNW_EBADFRAME;
   uintptr_t parent;
-  status = getXboxSEHParent(frame, parent);
+  status = getXboxSEHParent(frame, controlPC, parent);
   if (status != UNW_ESUCCESS)
     return status;
   _registers.setRegister(UNW_PPC64_R3, exceptionCode);
