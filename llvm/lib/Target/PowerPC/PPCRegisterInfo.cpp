@@ -1785,6 +1785,10 @@ PPCRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
 
   if (Subtarget.isTargetXbox360() &&
       MI.getOpcode() == TargetOpcode::LOCAL_ESCAPE) {
+    if (hasBasePointer(MF) && MF.hasEHFunclets() &&
+        MFI.getMaxAlign() > getFrameLowering(MF)->getStackAlign())
+      report_fatal_error("Xbox 360 exception handling does not support "
+                         "escaped locals with stack realignment");
     int FI = MI.getOperand(FIOperandNum).getIndex();
     MI.getOperand(FIOperandNum).ChangeToImmediate(MFI.getObjectOffset(FI));
     return false;

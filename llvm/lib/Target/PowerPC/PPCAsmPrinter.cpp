@@ -336,6 +336,7 @@ class PPCXbox360AsmPrinter : public PPCAsmPrinter {
     OwnedSEHException = 8,
     ItaniumHandler = 16,
   };
+  static constexpr unsigned LibunwindAlignmentShift = 8;
   static constexpr uint32_t LibunwindRecordVersion = 0x58534501;
 
   MCSymbol *UnwindBegin = nullptr;
@@ -478,6 +479,12 @@ void PPCXbox360AsmPrinter::beginUnwindRange(const MachineBasicBlock &MBB,
   LibunwindFlags = MBB.isCleanupFuncletEntry() ? CleanupFunclet
                     : MBB.isEHFuncletEntry()  ? CatchFunclet
                                               : 0;
+  if (MF->hasEHFunclets() &&
+      Subtarget->getRegisterInfo()->hasBasePointer(*MF) &&
+      MF->getFrameInfo().getMaxAlign() >
+          Subtarget->getFrameLowering()->getStackAlign())
+    LibunwindFlags |= Log2(MF->getFrameInfo().getMaxAlign())
+                      << LibunwindAlignmentShift;
   if (Handler && F.hasPersonalityFn() &&
       classifyEHPersonality(F.getPersonalityFn()) ==
           EHPersonality::MSVC_TableSEH) {

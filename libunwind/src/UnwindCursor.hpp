@@ -3478,7 +3478,9 @@ int UnwindCursor<A, R>::getXboxSEHFrame(__unw_xbox_seh_frame &frame) {
     if (status != XboxPdataResult::Found ||
         (parentMetadata.flags &
          (XboxSEH::CleanupFunclet | XboxSEH::CatchFunclet)) ||
-        parentMetadata.parentFrameSize != metadata.parentFrameSize)
+        parentMetadata.parentFrameSize != metadata.parentFrameSize ||
+        (parentMetadata.flags & XboxSEH::AlignmentMask) !=
+            (metadata.flags & XboxSEH::AlignmentMask))
       return UNW_EBADFRAME;
   }
   frame = {metadata.parent, metadata.parentFrameSize, metadata.flags};
@@ -3546,10 +3548,7 @@ int UnwindCursor<A, R>::getXboxSEHParent(const __unw_xbox_seh_frame &frame,
                                          uintptr_t &parent) {
   uint64_t sp = _registers.getSP();
   uint64_t fp = _registers.getRegister(UNW_PPC64_R31);
-  if (sp > UINT32_MAX || fp > UINT32_MAX || !sp || !fp || (sp & 15) ||
-      frame.parent_frame_size > UINT32_MAX - fp ||
-      ((fp + frame.parent_frame_size) & 15) ||
-      sp > fp + frame.parent_frame_size)
+  if (sp > UINT32_MAX || fp > UINT32_MAX || !sp || !fp || (sp & 15))
     return UNW_EBADFRAME;
   UnwindInfoSections sections;
   if (!_addressSpace.template findUnwindSections<R>(_info.start_ip, sections) ||
@@ -3566,18 +3565,24 @@ int UnwindCursor<A, R>::getXboxSEHParent(const __unw_xbox_seh_frame &frame,
                                 controlPC != _registers.getIP());
   if (status != UNW_STEP_SUCCESS)
     return status < 0 ? status : UNW_EBADFRAME;
-  uintptr_t value = uintptr_t(fp + frame.parent_frame_size);
+  uintptr_t value;
   if (frame.flags & XboxSEH::CleanupFunclet) {
-    uintptr_t trampolineParent;
-    status = getXboxSEHCleanupParent(trampolineParent);
+    status = getXboxSEHCleanupParent(value);
     if (status != UNW_ESUCCESS)
       return status;
-    if (value != trampolineParent)
-      return UNW_EBADFRAME;
-  } else if ((frame.flags & XboxSEH::CatchFunclet) ||
-             callerRegisters.getSP() != value) {
+  } else if (frame.flags & XboxSEH::CatchFunclet) {
     return UNW_EBADFRAME;
+  } else {
+    value = callerRegisters.getSP();
   }
+  unsigned alignment = (frame.flags & XboxSEH::AlignmentMask) >>
+                       XboxSEH::AlignmentShift;
+  uintptr_t aligned = alignment ? value & ~(uintptr_t((1u << alignment) - 1))
+                                : value;
+  if (!value || value > UINT32_MAX || (value & 15) || sp > value ||
+      aligned < frame.parent_frame_size ||
+      fp != aligned - frame.parent_frame_size)
+    return UNW_EBADFRAME;
   parent = value;
   return UNW_ESUCCESS;
 }
@@ -3609,7 +3614,9 @@ int UnwindCursor<A, R>::callXboxSEHScope(
         target.getXboxSEHFrame(targetFrame) != UNW_ESUCCESS ||
         !(targetFrame.flags & XboxSEH::CleanupFunclet) ||
         targetFrame.parent != frame.parent ||
-        targetFrame.parent_frame_size != frame.parent_frame_size)
+        targetFrame.parent_frame_size != frame.parent_frame_size ||
+        (targetFrame.flags & XboxSEH::AlignmentMask) !=
+            (frame.flags & XboxSEH::AlignmentMask))
       return UNW_EBADFRAME;
     __libunwind_xbox_seh_call(&_registers, scope.filter_or_finally, argument,
                               parent, XBOX_SEH_CALL_CLEANUP, state);

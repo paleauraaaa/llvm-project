@@ -105,6 +105,7 @@ namespace ExtendedOpcode {
 enum : unsigned {
   Cmp = 0,
   TrapWord = 4,
+  Subfc = 8,
   Ldx = 21,
   Lwzx = 23,
   And = 28,
@@ -184,13 +185,17 @@ struct Instruction {
 };
 
 struct Value {
-  enum Kind { Unknown, Constant, Stack, Register, CR } kind;
+  // AlignedStack and Remainder are relative to the incoming stack pointer.
+  enum Kind { Unknown, Constant, Stack, AlignedStack, Remainder, Adjustment,
+              Register, CR } kind;
   int64_t value;
+  unsigned alignment;
 };
 
 struct Save {
   int32_t offset;
   bool valid;
+  unsigned alignment;
 };
 
 inline bool fitsOffset(int64_t value) {
@@ -301,7 +306,7 @@ private:
   bool lrLive = true;
   unsigned crSavedFields = 0;
 
-  bool save(Value value, int64_t offset, unsigned size);
+  bool save(Value value, int64_t offset, unsigned size, unsigned alignment = 0);
   bool executePrologue(Instruction ins);
   bool executeHelper(uint32_t callAddress, Instruction call);
   bool executeEpilogue(Instruction ins);
@@ -312,7 +317,8 @@ private:
 };
 
 template <typename A, typename R>
-bool Interpreter<A, R>::save(Value value, int64_t offset, unsigned size) {
+bool Interpreter<A, R>::save(Value value, int64_t offset, unsigned size,
+                             unsigned alignment) {
   if (!fitsOffset(offset))
     return false;
   Save *slot = nullptr;
@@ -342,7 +348,7 @@ bool Interpreter<A, R>::save(Value value, int64_t offset, unsigned size) {
       return false;
   }
   if (slot)
-    *slot = {int32_t(offset), true};
+    *slot = {int32_t(offset), true, alignment};
   return true;
 }
 
@@ -352,7 +358,8 @@ bool Interpreter<A, R>::executePrologue(Instruction ins) {
   int64_t imm = ins.imm();
   if (op == Opcode::Addi || op == Opcode::Addis) {
     Value value = ra ? values[ra] : Value{Value::Constant, 0};
-    if (value.kind != Value::Constant && value.kind != Value::Stack)
+    if (value.kind != Value::Constant && value.kind != Value::Stack &&
+        value.kind != Value::AlignedStack)
       value = {Value::Unknown, 0};
     else
       value.value += imm * (op == Opcode::Addis ? 65536 : 1);
@@ -379,6 +386,35 @@ bool Interpreter<A, R>::executePrologue(Instruction ins) {
     values[ra] = {Value::Unknown, 0};
     return ra != SP;
   }
+  if (op == Opcode::RotateDoubleword) {
+    unsigned shift = ((ins.bits >> 11) & 31) | ((ins.bits & 2) << 4);
+    unsigned mask = ((ins.bits >> 6) & 31) | (ins.bits & 32);
+    if (((ins.bits >> 2) & 7) == 0 && !(ins.bits & 1) && shift == 0 &&
+        mask >= 49 && mask <= 59) {
+      Value source = values[rt];
+      values[ra] = source.kind == Value::Stack && source.value == 0
+                       ? Value{Value::Remainder, 0, 1u << (64 - mask)}
+                       : Value{Value::Unknown, 0};
+      return ra != SP;
+    }
+    if (((ins.bits >> 2) & 7) == 1 && !(ins.bits & 1) && shift == 0 &&
+        mask >= 48 && mask <= 58) {
+      values[ra] = {Value::Unknown, 0};
+      return ra != SP;
+    }
+    return false;
+  }
+  if (op == Opcode::Subfic && values[ra].kind == Value::Remainder) {
+    values[rt] = {Value::Adjustment, imm, values[ra].alignment};
+    return rt != SP;
+  }
+  if (op == Opcode::Extended && ins.xo() == ExtendedOpcode::Subfc) {
+    Value a = values[ra], b = values[rb];
+    if (a.kind != Value::Remainder || b.kind != Value::Constant)
+      return false;
+    values[rt] = {Value::Adjustment, b.value, a.alignment};
+    return rt != SP;
+  }
   if (op == Opcode::Extended && ins.xo() == ExtendedOpcode::Add) {
     Value a = values[ra], b = values[rb];
     if (a.kind == Value::Constant) {
@@ -387,9 +423,10 @@ bool Interpreter<A, R>::executePrologue(Instruction ins) {
       b = tmp;
     }
     values[rt] = {Value::Unknown, 0};
-    if ((a.kind == Value::Constant || a.kind == Value::Stack) &&
+    if ((a.kind == Value::Constant || a.kind == Value::Stack ||
+         a.kind == Value::AlignedStack) &&
         b.kind == Value::Constant && fitsOffset(a.value + b.value))
-      values[rt] = {a.kind, a.value + b.value};
+      values[rt] = {a.kind, a.value + b.value, a.alignment};
     return rt != SP;
   }
   if (ins.mflr()) {
@@ -406,6 +443,16 @@ bool Interpreter<A, R>::executePrologue(Instruction ins) {
     if (rt != SP || ra != SP || values[SP].kind != Value::Stack)
       return false;
     if (op == Opcode::Extended) {
+      if (values[rb].kind == Value::Adjustment) {
+        Value adjustment = values[rb];
+        if (values[SP].value != 0 || adjustment.value >= 0 ||
+            adjustment.value % adjustment.alignment ||
+            !fitsOffset(adjustment.value))
+          return false;
+        values[SP] = {Value::AlignedStack, adjustment.value,
+                      adjustment.alignment};
+        return true;
+      }
       if (values[rb].kind != Value::Constant)
         return false;
       imm = values[rb].value;
@@ -417,14 +464,16 @@ bool Interpreter<A, R>::executePrologue(Instruction ins) {
   }
   if (op == Opcode::Stw || op == Opcode::Stfd ||
       (op == Opcode::Std && ins.plainDS())) {
-    if (!ra || values[ra].kind != Value::Stack)
+    if (!ra || (values[ra].kind != Value::Stack &&
+                values[ra].kind != Value::AlignedStack))
       return false;
     if (op == Opcode::Std)
       imm = ins.ds();
     Value value = op == Opcode::Stfd ? Value{Value::Register, UNW_PPC64_F0 + rt}
                                      : values[rt];
     return save(value, values[ra].value + imm,
-                op == Opcode::Stw ? WordSize : DoublewordSize);
+                op == Opcode::Stw ? WordSize : DoublewordSize,
+                values[ra].alignment);
   }
   if (ins.vectorStore()) {
     Value base = ra ? values[ra] : Value{Value::Constant, 0};
@@ -434,13 +483,14 @@ bool Interpreter<A, R>::executePrologue(Instruction ins) {
       base = index;
       index = tmp;
     }
-    if (base.kind != Value::Stack || index.kind != Value::Constant)
+    if ((base.kind != Value::Stack && base.kind != Value::AlignedStack) ||
+        index.kind != Value::Constant)
       return false;
     unsigned v = ins.vector();
     if (v < FirstVector)
       return true;
     return save({Value::Register, UNW_PPC64_V32 + v - 32},
-                base.value + index.value, VectorSize);
+                base.value + index.value, VectorSize, base.alignment);
   }
   if (op == Opcode::Ld && ins.plainDS()) {
     values[rt] = {Value::Unknown, 0};
@@ -554,7 +604,8 @@ bool Interpreter<A, R>::executeEpilogue(Instruction ins) {
   }
   if (op == Opcode::Extended && ins.xo() == ExtendedOpcode::Or && ra == SP &&
       rt == rb) {
-    if (values[rt].kind != Value::Stack)
+    if (values[rt].kind != Value::Stack &&
+        values[rt].kind != Value::AlignedStack)
       return false;
     values[SP] = values[rt];
     return true;
@@ -583,26 +634,32 @@ bool Interpreter<A, R>::executeEpilogue(Instruction ins) {
     } else if (op == Opcode::Ld) {
       imm = ins.ds();
     }
-    if (base.kind != Value::Stack)
+    if (base.kind != Value::Stack && base.kind != Value::AlignedStack)
       return false;
     int64_t offset = base.value + imm;
     if (op == Opcode::Lwz || op == Opcode::Ld)
       values[rt] = {Value::Unknown, 0};
-    if (op == Opcode::Lwz && lrSave.valid && lrSave.offset == offset) {
+    if (op == Opcode::Lwz && lrSave.valid && lrSave.offset == offset &&
+        lrSave.alignment == base.alignment) {
       values[rt] = {Value::Register, UNW_PPC64_LR};
-    } else if (op == Opcode::Lwz && crSave.valid && crSave.offset == offset) {
+    } else if (op == Opcode::Lwz && crSave.valid && crSave.offset == offset &&
+               crSave.alignment == base.alignment) {
       values[rt] = {Value::CR, 0};
     } else if (op == Opcode::Ld && rt >= FirstNonvolatile &&
                gprSaves[rt].valid && gprSaves[rt].offset == offset &&
+               gprSaves[rt].alignment == base.alignment &&
                size == DoublewordSize) {
       gprSaves[rt].valid = false;
       values[rt] = {Value::Register, rt};
     } else if (op == Opcode::Lfd && rt >= FirstNonvolatile &&
-               fprSaves[rt].valid && fprSaves[rt].offset == offset) {
+               fprSaves[rt].valid && fprSaves[rt].offset == offset &&
+               fprSaves[rt].alignment == base.alignment) {
       fprSaves[rt].valid = false;
     } else if (vector && ins.vector() >= FirstVector &&
                vectorSaves[ins.vector() - FirstVector].valid &&
-               vectorSaves[ins.vector() - FirstVector].offset == offset) {
+               vectorSaves[ins.vector() - FirstVector].offset == offset &&
+               vectorSaves[ins.vector() - FirstVector].alignment ==
+                   base.alignment) {
       vectorSaves[ins.vector() - FirstVector].valid = false;
     }
     return vector || op == Opcode::Lfd || rt != SP;
@@ -629,7 +686,8 @@ bool Interpreter<A, R>::executeEpilogue(Instruction ins) {
 template <typename A, typename R>
 bool Interpreter<A, R>::restore(uint32_t cfa) {
   auto address = [cfa](const Save &save, unsigned size, uint32_t &out) {
-    if (!addOffset(cfa, save.offset, out) || out > UINT32_MAX - (size - 1) ||
+    uint32_t base = save.alignment ? cfa & ~(save.alignment - 1) : cfa;
+    if (!addOffset(base, save.offset, out) || out > UINT32_MAX - (size - 1) ||
         out % size)
       return false;
     return true;
@@ -779,13 +837,17 @@ int Interpreter<A, R>::step(bool requireEstablished,
     // Outside a recognized epilogue, a changed stack or frame pointer makes
     // the prologue's symbolic frame layout unreliable.
     // Cleanup funclets use r31 for the parent rather than their own frame.
-    bool hasFramePointer = values[FP].kind == Value::Stack;
+    bool hasFramePointer = values[FP].kind == Value::Stack ||
+                           values[FP].kind == Value::AlignedStack;
+    bool hasBasePointer =
+        values[30].kind == Value::Stack && values[30].value == 0;
     for (uint32_t address = prologueEnd; address < bodyEnd;
          address += XboxPdata::InstructionSize) {
       Instruction ins{as.get32(address)};
       if ((!hasFramePointer && mayWriteRegister(ins, SP)) ||
           ((hasFramePointer || (requireEstablished && !parentFrameSize)) &&
-           mayWriteRegister(ins, FP))) {
+           mayWriteRegister(ins, FP)) ||
+          (hasBasePointer && mayWriteRegister(ins, 30))) {
         // A complete earlier return path cannot reach the current PC.
         uint32_t end = address;
         while (end < bodyEnd && isEpilogueInstruction({as.get32(end)}))
@@ -796,10 +858,14 @@ int Interpreter<A, R>::step(bool requireEstablished,
       }
     }
   }
-  if (parentFrameSize && (values[FP].kind != Value::Stack ||
-                          values[FP].value != -int64_t(*parentFrameSize)))
+  if (parentFrameSize &&
+      ((values[FP].kind != Value::Stack &&
+        values[FP].kind != Value::AlignedStack) ||
+       values[FP].value != -int64_t(*parentFrameSize)))
     return UNW_EBADFRAME;
-  unsigned base = values[FP].kind == Value::Stack ? FP : SP;
+  unsigned base = values[30].kind == Value::Stack && values[30].value == 0
+                      ? 30
+                  : values[FP].kind == Value::Stack ? FP : SP;
   if (values[base].kind != Value::Stack)
     return UNW_EBADFRAME;
   uint64_t baseValue = regs.getRegister(UNW_PPC64_R0 + base);
@@ -807,7 +873,25 @@ int Interpreter<A, R>::step(bool requireEstablished,
   uint32_t cfa;
   if (baseValue > UINT32_MAX || !fitsOffset(cfaOffset) ||
       !addOffset(uint32_t(baseValue), int32_t(cfaOffset), cfa) ||
-      cfa % StackAlignment || !restore(cfa))
+      cfa % StackAlignment)
+    return UNW_EBADFRAME;
+  if (base == 30) {
+    unsigned frameReg = (values[FP].kind == Value::Stack ||
+                         values[FP].kind == Value::AlignedStack)
+                            ? FP
+                            : SP;
+    const Value &frame = values[frameReg];
+    if (frame.kind != Value::Stack && frame.kind != Value::AlignedStack)
+      return UNW_EBADFRAME;
+    uint32_t expected;
+    uint32_t frameBase =
+        frame.alignment ? cfa & ~(frame.alignment - 1) : cfa;
+    if (!fitsOffset(frame.value) ||
+        !addOffset(frameBase, int32_t(frame.value), expected) ||
+        regs.getRegister(UNW_PPC64_R0 + frameReg) != expected)
+      return UNW_EBADFRAME;
+  }
+  if (!restore(cfa))
     return UNW_EBADFRAME;
   return UNW_STEP_SUCCESS;
 }

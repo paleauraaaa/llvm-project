@@ -38,8 +38,11 @@ constexpr uint32_t CatchFunclet = 2;
 constexpr uint32_t CHandler = 4;
 constexpr uint32_t HandlerOwnership = 8;
 constexpr uint32_t ItaniumHandler = 16;
+constexpr unsigned AlignmentShift = 8;
+constexpr uint32_t AlignmentMask = 15u << AlignmentShift;
 constexpr uint32_t KnownFlags =
-    CleanupFunclet | CatchFunclet | CHandler | HandlerOwnership | ItaniumHandler;
+    CleanupFunclet | CatchFunclet | CHandler | HandlerOwnership | ItaniumHandler |
+    AlignmentMask;
 } // namespace XboxSEH
 
 namespace XboxPE {
@@ -189,7 +192,11 @@ inline XboxPdataResult findXboxSEHMetadata(const uint8_t *image,
     XboxSEHMetadata entry = {
         xboxReadBE32(record + 4), xboxReadBE32(record + 8),
         xboxReadBE32(record + 12), xboxReadBE32(record + 16)};
+    unsigned alignment = (entry.flags & XboxSEH::AlignmentMask) >>
+                         XboxSEH::AlignmentShift;
     if ((entry.flags & ~XboxSEH::KnownFlags) ||
+        (alignment && (alignment < 5 || alignment > 15)) ||
+        (alignment && entry.parentFrameSize % (1u << alignment)) ||
         ((entry.flags & XboxSEH::ItaniumHandler) &&
          (entry.flags & (XboxSEH::CHandler | XboxSEH::CleanupFunclet |
                          XboxSEH::CatchFunclet))) ||

@@ -454,6 +454,125 @@ static void testDynamicFrame() {
   assert(regs.gpr[31] == 0x87654321);
 }
 
+static void testRealignedFrame() {
+  const uint32_t ins[] = {
+      0x7d8802a6, // mflr r12
+      0xfbe1fff0, // std r31,-16(r1)
+      0xfbc1ffe8, // std r30,-24(r1)
+      0x9181fff8, // stw r12,-8(r1)
+      0x7c3e0b78, // mr r30,r1
+      0x782c06a0, // clrldi r12,r1,58
+      0x218cff40, // subfic r12,r12,-192
+      0x7c21616e, // stwux r1,r1,r12
+      0x7c3f0b78, // mr r31,r1
+      0x48000101, // body call
+      0x7fc1f378, // mr r1,r30
+      0x8181fff8, // lwz r12,-8(r1)
+      0x7d8803a6, // mtlr r12
+      0xebe1fff0, // ld r31,-16(r1)
+      0xebc1ffe8, // ld r30,-24(r1)
+      0x4e800020,
+  };
+  static Memory memory;
+  putInstructions(memory, ins, 16);
+  unw_proc_info_t info = function(16, 9);
+  uint32_t frameSize = 192;
+  for (uint32_t padding = 0; padding != 64; padding += 16) {
+    uint32_t callerSP = CallerSP + padding;
+    uint32_t frameSP = (callerSP & ~uint32_t(63)) - frameSize;
+    memory.put32(callerSP - 8, ReturnPC);
+    memory.put64(callerSP - 16, UINT64_C(0x1234567887654321));
+    memory.put64(callerSP - 24, UINT64_C(0x8765432112345678));
+    memory.put32(frameSP, callerSP);
+    Registers regs;
+    for (unsigned i = 14; i != 32; ++i)
+      regs.gpr[i] = i;
+    regs.gpr[1] = frameSP;
+    regs.gpr[30] = callerSP;
+    regs.gpr[31] = frameSP;
+    regs.lr = Code + 40;
+    regs.ip = Code + 36;
+    Registers body = regs;
+    XboxFrame::Interpreter<Memory, Registers> frame(memory, body, info, Code,
+                                                    0x1000);
+    assert(frame.step(true, &frameSize) == UNW_STEP_SUCCESS);
+    assert(body.gpr[1] == callerSP && body.ip == ReturnPC);
+    assert(body.gpr[30] == UINT64_C(0x8765432112345678));
+    assert(body.gpr[31] == UINT64_C(0x1234567887654321));
+
+    Registers invalid = regs;
+    invalid.gpr[31] += 16;
+    XboxFrame::Interpreter<Memory, Registers> wrongFP(memory, invalid, info,
+                                                      Code, 0x1000);
+    assert(wrongFP.step(true, &frameSize) == UNW_EBADFRAME);
+    uint32_t wrongSize = frameSize + 64;
+    invalid = regs;
+    XboxFrame::Interpreter<Memory, Registers> wrongFrameSize(
+        memory, invalid, info, Code, 0x1000);
+    assert(wrongFrameSize.step(true, &wrongSize) == UNW_EBADFRAME);
+
+    for (unsigned pc = 0; pc <= 9; ++pc) {
+      Registers partial;
+      for (unsigned i = 14; i != 32; ++i)
+        partial.gpr[i] = i;
+      partial.gpr[1] = pc > 7 ? frameSP : callerSP;
+      partial.gpr[12] = ReturnPC;
+      partial.gpr[30] =
+          pc > 4 ? callerSP : UINT64_C(0x8765432112345678);
+      partial.gpr[31] =
+          pc > 8 ? frameSP : UINT64_C(0x1234567887654321);
+      partial.lr = ReturnPC;
+      partial.ip = Code + 4 * pc;
+      assert(step(memory, partial, info) == UNW_STEP_SUCCESS);
+      assert(partial.gpr[1] == callerSP && partial.ip == ReturnPC);
+      assert(partial.gpr[30] == UINT64_C(0x8765432112345678));
+      assert(partial.gpr[31] == UINT64_C(0x1234567887654321));
+    }
+
+    for (unsigned pc = 10; pc <= 15; ++pc) {
+      Registers epilogue = regs;
+      epilogue.ip = Code + 4 * pc;
+      epilogue.gpr[1] = pc > 10 ? callerSP : frameSP;
+      epilogue.gpr[12] = pc > 11 ? ReturnPC : 0;
+      epilogue.lr = pc > 12 ? ReturnPC : Code + 40;
+      if (pc > 13)
+        epilogue.gpr[31] = UINT64_C(0x1234567887654321);
+      if (pc > 14)
+        epilogue.gpr[30] = UINT64_C(0x8765432112345678);
+      assert(step(memory, epilogue, info) == UNW_STEP_SUCCESS);
+      assert(epilogue.gpr[1] == callerSP && epilogue.ip == ReturnPC);
+      assert(epilogue.gpr[30] == UINT64_C(0x8765432112345678));
+      assert(epilogue.gpr[31] == UINT64_C(0x1234567887654321));
+    }
+  }
+
+  const uint32_t indexed[] = {
+      0x7d8802a6, 0xfbe1fff0, 0xfbc1ffe8, 0x9181fff8, 0x7c3e0b78,
+      0x782c06a0, // clrldi r12,r1,58
+      0x3960ff40, // li r11,-192
+      0x7d8c5810, // subfc r12,r12,r11
+      0x7c21616e, 0x7c3f0b78, 0x48000101, 0x4e800020,
+  };
+  putInstructions(memory, indexed, 12);
+  uint32_t callerSP = CallerSP + 48;
+  uint32_t frameSP = (callerSP & ~uint32_t(63)) - frameSize;
+  memory.put32(callerSP - 8, ReturnPC);
+  memory.put64(callerSP - 16, 31);
+  memory.put64(callerSP - 24, 30);
+  Registers regs;
+  for (unsigned i = 14; i != 32; ++i)
+    regs.gpr[i] = i;
+  regs.gpr[1] = regs.gpr[31] = frameSP;
+  regs.gpr[30] = callerSP;
+  regs.lr = Code + 44;
+  regs.ip = Code + 40;
+  info = function(12, 10);
+  XboxFrame::Interpreter<Memory, Registers> indexedFrame(memory, regs, info,
+                                                        Code, 0x1000);
+  assert(indexedFrame.step(true, &frameSize) == UNW_STEP_SUCCESS);
+  assert(regs.gpr[1] == callerSP && regs.ip == ReturnPC);
+}
+
 static void testCleanupParent() {
   static Memory memory;
   const uint32_t sp = 0x2000, cleanup = 0x1200;
@@ -532,6 +651,7 @@ int main() {
   testBodyComparisons();
   testBodyTraps();
   testDynamicFrame();
+  testRealignedFrame();
   testCleanupParent();
 #if defined(__powerpc64__) && defined(_XBOX) && _XBOX_VER == 200
   DbgPrint("libunwind xbox frame restoration: PASS\n");

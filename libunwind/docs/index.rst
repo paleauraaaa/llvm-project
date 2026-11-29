@@ -123,10 +123,13 @@ Notes and Known Issues
   flag 4 a native C SEH handler, flag 8 an ownership-aware C handler, and
   flag 16 an Itanium personality. Absence of these flags does not identify a
   handler's ABI. For a funclet after its
-  prologue, its parent entry stack
-  pointer in the established funclet body is the parent frame pointer in r31
-  plus the recorded frame size; this is not valid throughout the prologue or
-  epilogue.
+  prologue, the established parent frame pointer in r31 is the parent entry
+  stack pointer, rounded down to its required alignment, minus the recorded
+  frame size. Bits 8 through 11 of the flags encode the alignment's base-two
+  logarithm, or zero when no additional alignment is required. Realigned EH
+  frames with alignment above 32768 bytes, variable-sized objects, escaped
+  locals, stack probes or over-aligned private spills are not supported. The
+  relationship is not valid throughout the prologue or epilogue.
   The section is auxiliary; existing kernel ``.pdata`` is unchanged. The
   internal cursor can validate and read these records, including the parent
   record of a funclet. It can enumerate bounded C SEH scopes and validate

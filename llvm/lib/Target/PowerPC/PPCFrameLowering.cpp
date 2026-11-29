@@ -543,6 +543,10 @@ void PPCFrameLowering::calculateXboxEHFuncletFrame(MachineFunction &MF) const {
     if (MFI.isDeadObjectIndex(FI) || !MFI.isSpillSlotObjectIndex(FI) ||
         PFI->isSharedXboxEHSpillSlot(FI))
       continue;
+    if (MF.getSubtarget().getRegisterInfo()->hasStackRealignment(MF) &&
+        MFI.getObjectAlign(FI) > getStackAlign())
+      report_fatal_error("Xbox 360 realigned exception frames do not support "
+                         "over-aligned private spills");
     Size = alignTo(Size + MFI.getObjectSize(FI), MFI.getObjectAlign(FI));
     PFI->setXboxEHSpillOffset(FI, -(int64_t)Size);
   }
@@ -841,10 +845,23 @@ void PPCFrameLowering::emitPrologue(MachineFunction &MF,
   bool MustSaveCR = !MustSaveCRs.empty();
   // Do we have a frame pointer and/or base pointer for this function?
   bool HasFP = hasFP(MF);
-  bool HasBP = RegInfo->hasBasePointer(MF);
-  if (isXbox360 && MF.hasEHFunclets() && HasBP)
+  bool ParentHasBP = RegInfo->hasBasePointer(MF);
+  // Funclets inherit r30 as the parent's entry SP; their private frame needs
+  // only ABI alignment and must not overwrite that base pointer.
+  bool HasBP = ParentHasBP && !IsXboxFunclet;
+  if (isXbox360 && MF.hasEHFunclets() && ParentHasBP &&
+      Log2(MFI.getMaxAlign()) >= 16)
     report_fatal_error(
-        "Xbox 360 exception handling does not support stack realignment");
+        "Xbox 360 exception handling stack alignment exceeds 32768 bytes");
+  if (isXbox360 && MF.hasEHFunclets() && ParentHasBP &&
+      MFI.hasVarSizedObjects())
+    report_fatal_error(
+        "Xbox 360 exception handling does not support stack realignment "
+        "with variable-sized objects");
+  if (isXbox360 && MF.hasEHFunclets() && ParentHasBP && UseXboxStackProbe)
+    report_fatal_error(
+        "Xbox 360 exception handling does not support stack realignment "
+        "with stack probes");
   bool HasRedZone = isPPC64 || !isSVR4ABI;
   const bool HasROPProtect = Subtarget.hasROPProtect();
   bool HasPrivileged = Subtarget.hasPrivileged();
@@ -1015,20 +1032,30 @@ void PPCFrameLowering::emitPrologue(MachineFunction &MF,
 
   if (IsXboxFunclet) {
     MBB.addLiveIn(PPC::X12);
+    if (ParentHasBP)
+      MBB.addLiveIn(PPC::X30);
     BuildMI(MBB, MBBI, dl, StoreInst)
         .addReg(FPReg)
         .addImm(FPOffset)
         .addReg(SPReg);
     // Recover the parent frame before the LR/CR saves clobber r12.
     int64_t ParentOffset = -(int64_t)MFI.getStackSize();
+    Register ParentReg = PPC::X12;
+    if (ParentHasBP && MFI.getMaxAlign() > getStackAlign()) {
+      BuildMI(MBB, MBBI, dl, TII.get(PPC::RLDICR), FPReg)
+          .addReg(ParentReg)
+          .addImm(0)
+          .addImm(63 - Log2(MFI.getMaxAlign()));
+      ParentReg = FPReg;
+    }
     if (isInt<16>(ParentOffset)) {
       BuildMI(MBB, MBBI, dl, TII.get(PPC::ADDI8), FPReg)
-          .addReg(PPC::X12)
+          .addReg(ParentReg)
           .addImm(ParentOffset);
     } else {
       TII.materializeImmPostRA(MBB, MBBI, dl, PPC::X0, ParentOffset);
       BuildMI(MBB, MBBI, dl, TII.get(PPC::ADD8), FPReg)
-          .addReg(PPC::X12)
+          .addReg(ParentReg)
           .addReg(PPC::X0);
     }
   }
@@ -1859,7 +1886,7 @@ void PPCFrameLowering::emitEpilogue(MachineFunction &MF,
   bool MustSaveCR = !MustSaveCRs.empty();
   // Do we have a frame pointer and/or base pointer for this function?
   bool HasFP = hasFP(MF);
-  bool HasBP = RegInfo->hasBasePointer(MF);
+  bool HasBP = RegInfo->hasBasePointer(MF) && !IsXboxFunclet;
   bool HasRedZone = Subtarget.isPPC64() || !Subtarget.isSVR4ABI();
   bool HasROPProtect = Subtarget.hasROPProtect();
   bool HasPrivileged = Subtarget.hasPrivileged();
