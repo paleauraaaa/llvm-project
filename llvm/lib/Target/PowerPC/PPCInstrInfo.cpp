@@ -2480,7 +2480,9 @@ bool PPCInstrInfo::optimizeCompareInstr(MachineInstr &CmpInstr, Register SrcReg,
                                         Register SrcReg2, int64_t Mask,
                                         int64_t Value,
                                         const MachineRegisterInfo *MRI) const {
-  if (DisableCmpOpt)
+  // Xbox 360 environments can use 32-bit record-form CR0 semantics despite
+  // having 64-bit registers. Explicit compares work in either mode.
+  if (DisableCmpOpt || Subtarget.isTargetXbox360())
     return false;
 
   int OpC = CmpInstr.getOpcode();
@@ -2880,6 +2882,9 @@ bool PPCInstrInfo::optimizeCompareInstr(MachineInstr &CmpInstr, Register SrcReg,
 }
 
 bool PPCInstrInfo::optimizeCmpPostRA(MachineInstr &CmpMI) const {
+  if (Subtarget.isTargetXbox360())
+    return false;
+
   MachineRegisterInfo *MRI = &CmpMI.getParent()->getParent()->getRegInfo();
   if (MRI->isSSA())
     return false;
